@@ -1,0 +1,65 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --bg:#000; --fg:#e8e8e8; --dim:#9a9a9a; --hover:#242424; --accent:#ff6b6b; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html,body { height:100%; background:var(--bg); color:var(--fg);
+    font:12.5px "Segoe UI Variable","Segoe UI",system-ui,sans-serif; overflow:hidden;
+    user-select:none; -webkit-user-select:none; cursor:default; }
+  #bar { display:flex; align-items:stretch; height:100%; }
+  #left { display:flex; align-items:center; gap:2px; padding-left:8px; }
+  #logo { width:18px; height:18px; margin-right:6px; display:block; }
+  #title { font-weight:600; letter-spacing:.2px; color:var(--fg); white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; max-width:100%; padding:0 12px; }
+  #drag { flex:1; min-width:0; display:flex; align-items:center; justify-content:center; }
+  button { background:transparent; border:0; color:var(--dim); display:flex; align-items:center;
+    justify-content:center; outline:none; }
+  .nav { width:30px; height:26px; border-radius:6px; align-self:center; }
+  .nav:hover { background:var(--hover); color:var(--fg); }
+  .wc { width:46px; height:100%; color:var(--fg); }
+  .wc:hover { background:#2a2a2a; }
+  #close:hover { background:#e5484d; color:#fff; }
+  svg { display:block; }
+  .rs { position:fixed; z-index:10; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div id="left">
+    <img id="logo" width="18" height="18" alt="" draggable="false" src="data:image/png;base64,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">
+    <button class="nav" data-act="back" title="Back"><svg width="14" height="14" viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="nav" data-act="fwd" title="Forward"><svg width="14" height="14" viewBox="0 0 16 16"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="nav" data-act="reload" title="Reload"><svg width="14" height="14" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  </div>
+  <div id="drag"><span id="title">Spotify</span></div>
+  <button class="wc" data-act="min" title="Minimize"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor"/></svg></button>
+  <button class="wc" data-act="max" title="Maximize"><svg width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor"/></svg></button>
+  <button class="wc" id="close" data-act="close" title="Close"><svg width="10" height="10" viewBox="0 0 10 10"><path d="m0 0 10 10M10 0 0 10" stroke="currentColor"/></svg></button>
+</div>
+<script>
+  const post = (m) => { try { window.ipc.postMessage(m); } catch (e) {} };
+  document.querySelectorAll("button").forEach((b) =>
+    b.addEventListener("click", () => post(b.dataset.act)));
+  const drag = document.getElementById("drag");
+  const logo = document.getElementById("logo");
+  [drag, logo].forEach((el) => el.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    post(e.detail === 2 ? "max" : "drag");
+  }));
+  // Resize grips along the top edge and top corners.
+  const grip = (css, dir, cur) => {
+    const d = document.createElement("div");
+    d.className = "rs"; d.style.cssText = css + ";cursor:" + cur;
+    d.addEventListener("mousedown", (e) => { if (e.button === 0) { e.preventDefault(); post("resize:" + dir); } });
+    document.body.appendChild(d);
+  };
+  grip("top:0;left:6px;right:6px;height:3px", "N", "ns-resize");
+  grip("top:0;left:0;width:6px;height:6px", "NW", "nwse-resize");
+  grip("top:0;right:0;width:6px;height:6px", "NE", "nesw-resize");
+  grip("top:6px;left:0;width:3px;bottom:0", "W", "ew-resize");
+  grip("top:6px;right:0;width:3px;bottom:0", "E", "ew-resize");
+</script>
+</body>
+</html>
