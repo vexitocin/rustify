@@ -188,27 +188,106 @@ const ADBLOCK_JS: &str = r##"(() => {
     navigator.sendBeacon = (url, data) => (isBlocked(url) ? true : origBeacon(url, data));
   }
 
-  const AD_UI = '[data-testid*="ad-"],[data-testid="ad-companion-card"],[data-testid="ad-companion-card-tagline"],[data-context-item-type="ad"]';
-  const mutedByUs = new Set();
-  const sped = new Map();
+  const AD_UI = [
+    '[data-testid*="ad-"]',
+    '[data-testid="ad-companion-card"]',
+    '[data-testid="ad-companion-card-tagline"]',
+    '[data-testid="ad-banner"]',
+    '[data-testid="ad-slot"]',
+    '[data-testid="adslot"]',
+    '[data-testid="ad-label"]',
+    '[data-testid="ad-message"]',
+    '[data-testid*="sponsor"]',
+    '[data-context-item-type="ad"]',
+    '[aria-label*="advertisement" i]',
+    '[aria-label*="sponsored" i]'
+  ].join(",");
+  const AD_RATES = [16, 8, 4, 2];
+  const mediaState = new Map();
   let adActive = false;
-  setInterval(() => {
-    let ad = false;
-    try { ad = !!document.querySelector(AD_UI); } catch (e) {}
-    if (ad) {
-      document.querySelectorAll("audio,video").forEach((m) => {
-        if (!m.muted) { m.muted = true; mutedByUs.add(m); }
-        if (!sped.has(m)) sped.set(m, m.playbackRate || 1);
-        try { if (m.playbackRate !== 16) m.playbackRate = 16; } catch (e) {}
+
+  const enforceAdRate = (media) => {
+    let rate = AD_RATES[AD_RATES.length - 1];
+    for (const candidate of AD_RATES) {
+      try {
+        media.playbackRate = candidate;
+        if (media.playbackRate === candidate) {
+          rate = candidate;
+          break;
+        }
+      } catch (e) {}
+    }
+    try { media.defaultPlaybackRate = rate; } catch (e) {}
+  };
+
+  const trackMedia = (media) => {
+    let state = mediaState.get(media);
+    if (!state) {
+      state = {
+        muted: media.muted,
+        playbackRate: media.playbackRate,
+        defaultPlaybackRate: media.defaultPlaybackRate,
+        rateHandler: null
+      };
+      mediaState.set(media, state);
+    }
+    if (!state.rateHandler) {
+      state.rateHandler = () => {
+        if (adActive) enforceAdRate(media);
+      };
+      media.addEventListener("ratechange", state.rateHandler);
+    }
+  };
+
+  const updateAdPlayback = () => {
+    let detected = false;
+    try { detected = !!document.querySelector(AD_UI); } catch (e) {}
+    if (detected) {
+      adActive = true;
+      document.querySelectorAll("audio,video").forEach((media) => {
+        trackMedia(media);
+        media.muted = true;
+        enforceAdRate(media);
       });
     } else if (adActive) {
-      mutedByUs.forEach((m) => { m.muted = false; });
-      mutedByUs.clear();
-      sped.forEach((rate, m) => { try { m.playbackRate = rate; } catch (e) {} });
-      sped.clear();
+      adActive = false;
+      mediaState.forEach((state, media) => {
+        media.removeEventListener("ratechange", state.rateHandler);
+        if (media.muted) media.muted = state.muted;
+        if (AD_RATES.includes(media.playbackRate)) media.playbackRate = state.playbackRate;
+        if (AD_RATES.includes(media.defaultPlaybackRate)) {
+          media.defaultPlaybackRate = state.defaultPlaybackRate;
+        }
+      });
+      mediaState.clear();
     }
-    adActive = ad;
-  }, 250);
+  };
+
+  let updateQueued = false;
+  const queueAdUpdate = () => {
+    if (updateQueued) return;
+    updateQueued = true;
+    setTimeout(() => {
+      updateQueued = false;
+      updateAdPlayback();
+    }, 50);
+  };
+  new MutationObserver(queueAdUpdate).observe(document, {
+    attributes: true,
+    childList: true,
+    subtree: true,
+    attributeFilter: ["data-testid", "data-context-item-type", "aria-label"]
+  });
+  document.addEventListener("play", (event) => {
+    if (adActive && event.target instanceof HTMLMediaElement) {
+      trackMedia(event.target);
+      event.target.muted = true;
+      enforceAdRate(event.target);
+    } else {
+      queueAdUpdate();
+    }
+  }, true);
+  setInterval(updateAdPlayback, 100);
 
   const css = HIDE.map((s) => s + "{display:none !important}").join("\n");
   const inject = () => {
