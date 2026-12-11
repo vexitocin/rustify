@@ -9,6 +9,9 @@ The app loads customizations at startup from its data directory:
 - Put standalone JavaScript plugins in `plugins/` as `.js` files. They load in
   filename order after the page DOM is ready.
 
+An example theme is available at [`examples/rs.css`](examples/rs.css), containing the main accent color of this project :)
+Copy it to the app data directory as `theme.css` to use it.
+
 On Linux and macOS, the default directory is `~/.local/share/spotify-rs` (or
 `$XDG_DATA_HOME/spotify-rs` when `XDG_DATA_HOME` is set). On Windows, it is
 `%APPDATA%/spotify-rs` when no earlier data-directory environment variable is
