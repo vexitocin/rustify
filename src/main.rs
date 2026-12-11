@@ -1,6 +1,6 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tao::{
     dpi::LogicalSize,
@@ -15,7 +15,6 @@ mod win;
 
 const SPOTIFY_URL: &str = "https://open.spotify.com";
 
-// Spotify's player refuses some embedded/unknown browsers, so present as a modern desktop browser.
 #[cfg(target_os = "windows")]
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
@@ -26,8 +25,6 @@ const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-/// Hosts the app is allowed to navigate to inside the window.
-/// Everything else (e.g. external links) is blocked.
 fn is_allowed(url: &str) -> bool {
     const ALLOWED: [&str; 6] = [
         "spotify.com",
@@ -35,10 +32,8 @@ fn is_allowed(url: &str) -> bool {
         "scdn.co",
         "spotify.net",
         "recaptcha.net",
-        "google.com", // login captcha / Google sign-in
+        "google.com",
     ];
-    // Restrict in-app navigation to HTTPS and compare the hostname itself.
-    // This rejects user-info tricks and lookalike domains.
     let rest = match url.strip_prefix("https://") {
         Some(rest) => rest,
         None => return false,
@@ -57,7 +52,6 @@ fn is_allowed(url: &str) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
-/// Persistent profile dir so you stay logged in between launches.
 fn data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -69,7 +63,59 @@ fn data_dir() -> PathBuf {
     dir
 }
 
-/// Render strings as a JS array literal, safely escaped.
+const DEFAULT_BLOCK: &[&str] = &[
+    "spclient.wg.spotify.com/ads/",
+    "spclient.wg.spotify.com/ad-logic/",
+    "spclient.wg.spotify.com/gabo-receiver-service/",
+    "/ads/v1/",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "pagead2.",
+    "adsafeprotected.com",
+    "moatads.com",
+    "scorecardresearch.com",
+];
+
+const DEFAULT_HIDE: &[&str] = &[
+    ".main-leaderboardComponent-container",
+    "[data-testid=\"leaderboard-ad\"]",
+    "[data-testid=\"adslot\"]",
+    "[data-testid=\"ad-slot\"]",
+    "[data-testid=\"sponsored-banner\"]",
+    ".sponsor-container",
+    "[data-testid*=\"upsell\"]",
+    "[data-testid*=\"upgrade\"]",
+    "a[href*=\"/premium\"][data-testid=\"upgrade-button\"]",
+    "a[href*=\"/premium\"]",
+    "[data-testid=\"upgrade-button\"]",
+    "button[title=\"Upgrade to Premium\"]",
+    "button[aria-label=\"Upgrade to Premium\"]",
+    "a[href=\"/download\"]",
+    "[data-testid=\"cookie-policy-banner\"]",
+    "#onetrust-consent-sdk",
+];
+
+fn parse_filters(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut block, mut hide) = (Vec::new(), Vec::new());
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('!') {
+            continue;
+        }
+        if let Some(sel) = line.strip_prefix("##") {
+            if !sel.is_empty() {
+                hide.push(sel.to_string());
+            }
+        } else {
+            let pat = line.trim_start_matches("||");
+            if !pat.is_empty() {
+                block.push(pat.to_string());
+            }
+        }
+    }
+    (block, hide)
+}
+
 fn js_array<I: IntoIterator<Item = String>>(items: I) -> String {
     let mut out = String::from("[");
     for (i, it) in items.into_iter().enumerate() {
@@ -92,6 +138,227 @@ fn js_array<I: IntoIterator<Item = String>>(items: I) -> String {
     out
 }
 
+fn js_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c <= '\u{001f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+const ADBLOCK_JS: &str = r##"(() => {
+  if (window.__spotifyRsAdblock) return;
+  window.__spotifyRsAdblock = true;
+  const BLOCK = __BLOCK__;
+  const HIDE = __HIDE__;
+
+  const isBlocked = (u) => {
+    try { u = String((u && u.url) || u); } catch (e) { return false; }
+    return BLOCK.some((p) => u.includes(p));
+  };
+
+  const origFetch = window.fetch;
+  window.fetch = function (input, init) {
+    if (isBlocked(input)) return Promise.reject(new TypeError("Failed to fetch"));
+    return origFetch.apply(this, arguments);
+  };
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    if (isBlocked(url)) {
+      arguments[1] = "data:,";
+    }
+    return origOpen.apply(this, arguments);
+  };
+
+  if (navigator.sendBeacon) {
+    const origBeacon = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = (url, data) => (isBlocked(url) ? true : origBeacon(url, data));
+  }
+
+  const AD_UI = '[data-testid*="ad-"],[data-testid="ad-companion-card"],[data-testid="ad-companion-card-tagline"],[data-context-item-type="ad"]';
+  const mutedByUs = new Set();
+  const sped = new Map();
+  let adActive = false;
+  setInterval(() => {
+    let ad = false;
+    try { ad = !!document.querySelector(AD_UI); } catch (e) {}
+    if (ad) {
+      document.querySelectorAll("audio,video").forEach((m) => {
+        if (!m.muted) { m.muted = true; mutedByUs.add(m); }
+        if (!sped.has(m)) sped.set(m, m.playbackRate || 1);
+        try { if (m.playbackRate !== 16) m.playbackRate = 16; } catch (e) {}
+      });
+    } else if (adActive) {
+      mutedByUs.forEach((m) => { m.muted = false; });
+      mutedByUs.clear();
+      sped.forEach((rate, m) => { try { m.playbackRate = rate; } catch (e) {} });
+      sped.clear();
+    }
+    adActive = ad;
+  }, 250);
+
+  const css = HIDE.map((s) => s + "{display:none !important}").join("\n");
+  const inject = () => {
+    const parent = document.head || document.documentElement;
+    if (!parent) return false;
+    const st = document.createElement("style");
+    st.id = "spotify-rs-adblock";
+    st.textContent = css;
+    parent.appendChild(st);
+    return true;
+  };
+  if (!inject()) {
+    const mo = new MutationObserver(() => { if (inject()) mo.disconnect(); });
+    mo.observe(document, { childList: true, subtree: true });
+  }
+})();"##;
+
+fn adblock_script(dir: &Path) -> String {
+    let path = dir.join("filters.txt");
+    if !path.exists() {
+        let _ = std::fs::write(&path, "");
+    }
+    let (user_block, user_hide) =
+        parse_filters(&std::fs::read_to_string(&path).unwrap_or_default());
+
+    let block = DEFAULT_BLOCK.iter().map(|s| s.to_string()).chain(user_block);
+    let hide = DEFAULT_HIDE.iter().map(|s| s.to_string()).chain(user_hide);
+
+    let block = js_array(block);
+    let hide = js_array(hide);
+    let (prefix, rest) = ADBLOCK_JS.split_once("__BLOCK__").unwrap();
+    let (middle, suffix) = rest.split_once("__HIDE__").unwrap();
+    format!("{prefix}{block}{middle}{hide}{suffix}")
+}
+
+const THEME_JS: &str = r##"(() => {
+  if (window.__spotifyRsTheme) return;
+  window.__spotifyRsTheme = true;
+  const THEME = __THEME__;
+
+  const injectTheme = () => {
+    if (!THEME || document.getElementById("spotify-rs-theme")) return true;
+    const parent = document.head || document.documentElement;
+    if (!parent) return false;
+    const style = document.createElement("style");
+    style.id = "spotify-rs-theme";
+    style.textContent = THEME;
+    parent.appendChild(style);
+    return true;
+  };
+  if (!injectTheme()) {
+    const observer = new MutationObserver(() => {
+      if (injectTheme()) observer.disconnect();
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  }
+})();"##;
+
+const PLUGIN_JS: &str = r##"(() => {
+  const run = () => {
+    try {
+__SOURCE__
+    } catch (error) {
+      console.error("spotify-rs: failed to load plugin", __NAME__, error);
+    }
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", run, { once: true });
+  } else {
+    setTimeout(run, 0);
+  }
+})();"##;
+
+fn customization_scripts(dir: &Path) -> Vec<String> {
+    let mut scripts = Vec::new();
+    let theme_path = dir.join("theme.css");
+    let theme = match std::fs::read_to_string(&theme_path) {
+        Ok(theme) => theme,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            eprintln!("failed to read {}: {error}", theme_path.display());
+            String::new()
+        }
+    };
+    if !theme.is_empty() {
+        let (prefix, suffix) = THEME_JS.split_once("__THEME__").unwrap();
+        scripts.push(format!("{prefix}{}{suffix}", js_string(&theme)));
+    }
+
+    let plugin_dir = dir.join("plugins");
+    let mut paths = Vec::new();
+    match std::fs::read_dir(&plugin_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        eprintln!("failed to read an entry in {}: {error}", plugin_dir.display());
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let is_file = match entry.file_type() {
+                    Ok(kind) => kind.is_file(),
+                    Err(error) => {
+                        eprintln!("failed to inspect {}: {error}", path.display());
+                        continue;
+                    }
+                };
+                let is_js_file = is_file
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("js"));
+                if is_js_file {
+                    paths.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("failed to read {}: {error}", plugin_dir.display()),
+    }
+    paths.sort();
+
+    for path in paths {
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("failed to read {}: {error}", path.display());
+                continue;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        let (prefix, rest) = PLUGIN_JS.split_once("__SOURCE__").unwrap();
+        let (middle, suffix) = rest.split_once("__NAME__").unwrap();
+        let name = js_string(&name);
+        scripts.push(format!("{prefix}{source}{middle}{name}{suffix}"));
+    }
+    scripts
+}
+
+fn startup_scripts(dir: &Path) -> Vec<String> {
+    let mut scripts = vec![adblock_script(dir)];
+    scripts.extend(customization_scripts(dir));
+    scripts
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -110,6 +377,52 @@ mod tests {
     #[test]
     fn escapes_js() {
         assert_eq!(js_array(["a\"b</script>".to_string()]), "[\"a\\\"b\\u003c/script>\"]");
+    }
+
+    #[test]
+    fn escapes_js_string() {
+        assert_eq!(
+            js_string("line one\n</script>"),
+            "\"line one\\n\\u003c/script>\""
+        );
+    }
+
+    #[test]
+    fn parses_filters() {
+        let (b, h) = parse_filters("! c\n||ads.example.com\n##.banner\n\n/pixel\n");
+        assert_eq!(b, vec!["ads.example.com", "/pixel"]);
+        assert_eq!(h, vec![".banner"]);
+    }
+
+    #[test]
+    fn loads_theme_and_plugins_in_stable_order() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "spotify-rs-customization-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let plugin_dir = dir.join("plugins");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(dir.join("theme.css"), ".custom { color: red; }").unwrap();
+        std::fs::write(plugin_dir.join("zeta.js"), "window.zeta = true;").unwrap();
+        std::fs::write(plugin_dir.join("alpha.js"), "window.alpha = true;").unwrap();
+        std::fs::write(plugin_dir.join("ignored.txt"), "not a plugin").unwrap();
+
+        let scripts = customization_scripts(&dir);
+        let script = scripts.join("\n");
+        let alpha = script.find("\"alpha.js\"").unwrap();
+        let zeta = script.find("\"zeta.js\"").unwrap();
+        assert_eq!(scripts.len(), 3);
+        assert!(script.contains(".custom { color: red; }"));
+        assert!(alpha < zeta);
+        assert!(!script.contains("ignored.txt"));
+        assert!(script.contains("window.alpha = true;"));
+        assert!(script.contains("window.zeta = true;"));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -130,15 +443,12 @@ fn main() -> wry::Result<()> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Linux / macOS: native window decorations, single webview.
-// ---------------------------------------------------------------------------
 #[cfg(not(windows))]
 fn run_other() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::new().build();
 
     let window = WindowBuilder::new()
-        .with_title("Spotify")
+        .with_title("")
         .with_window_icon(Some(app_icon()))
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(800.0, 500.0))
@@ -146,12 +456,16 @@ fn run_other() -> wry::Result<()> {
         .expect("failed to create window");
 
     let data = data_dir();
-    let mut web_context = wry::WebContext::new(Some(data));
+    let mut web_context = wry::WebContext::new(Some(data.clone()));
+    let scripts = startup_scripts(&data);
 
     let builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(SPOTIFY_URL)
         .with_user_agent(USER_AGENT)
-        .with_autoplay(true)
+        .with_autoplay(true);
+    let builder = scripts
+        .iter()
+        .fold(builder, |builder, script| builder.with_initialization_script(script))
         .with_navigation_handler(|url| {
             let ok = is_allowed(&url);
             if !ok {
@@ -184,17 +498,11 @@ fn run_other() -> wry::Result<()> {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Windows: frameless window = custom header webview + Spotify webview,
-// plus taskbar thumbnail buttons.
-// ---------------------------------------------------------------------------
 #[cfg(windows)]
 const HEADER_HTML: &str = include_str!("../assets/header.html");
 #[cfg(windows)]
 const HEADER_H: f64 = 36.0;
 
-/// Runs inside the Spotify page: reports play state to the app and adds
-/// invisible edge grips so the frameless window can be resized.
 #[cfg(windows)]
 const APP_JS: &str = r##"(() => {
   if (window.__spotifyRsApp) return;
@@ -248,7 +556,7 @@ fn run_windows() -> wry::Result<()> {
 
     let icon = app_icon();
     let window = WindowBuilder::new()
-        .with_title("Spotify")
+        .with_title("spotify-rs")
         .with_decorations(false)
         .with_undecorated_shadow(true)
         .with_window_icon(Some(icon.clone()))
@@ -288,11 +596,16 @@ fn run_windows() -> wry::Result<()> {
         .with_ipc_handler(ipc.clone())
         .build_as_child(&window)?;
 
-    let spotify = WebViewBuilder::with_web_context(&mut web_context)
+    let scripts = startup_scripts(&data);
+    let mut spotify_builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(SPOTIFY_URL)
         .with_user_agent(USER_AGENT)
         .with_autoplay(true)
-        .with_background_color((18, 18, 18, 255))
+        .with_background_color((18, 18, 18, 255));
+    for script in &scripts {
+        spotify_builder = spotify_builder.with_initialization_script(script);
+    }
+    let spotify = spotify_builder
         .with_initialization_script(APP_JS)
         .with_ipc_handler(ipc)
         .with_document_title_changed_handler(move |t| {
@@ -315,14 +628,13 @@ fn run_windows() -> wry::Result<()> {
     let mut thumb = ThumbBar::new(window.hwnd());
     let mut playing = false;
     let mut attempts = 0u32;
-    let mut current_title = String::from("Spotify");
+    let mut current_title = String::from("spotify-rs");
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let mut exit = false;
 
         match event {
-            // The taskbar button may not exist yet at startup, so retry briefly.
             Event::NewEvents(StartCause::Init)
             | Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if let Some(t) = thumb.as_mut() {

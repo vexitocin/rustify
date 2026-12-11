@@ -1,7 +1,3 @@
-//! Windows-only pieces: taskbar thumbnail toolbar (prev / play-pause / next),
-//! the window subclass that receives its clicks, and the IPC vocabulary the
-//! header and player webviews use to talk to the event loop.
-
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Mutex,
@@ -28,10 +24,6 @@ use windows::{
     },
 };
 
-// ---------------------------------------------------------------------------
-// Events
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy)]
 pub enum Media {
     Prev,
@@ -55,7 +47,6 @@ pub enum UserEvent {
     Title(String),
 }
 
-/// Parse the small text protocol sent through `window.ipc.postMessage`.
 pub fn parse_ipc(msg: &str) -> Option<UserEvent> {
     Some(match msg {
         "drag" => UserEvent::Drag,
@@ -84,18 +75,15 @@ pub fn parse_ipc(msg: &str) -> Option<UserEvent> {
     })
 }
 
-/// Spotify's web player titles the page "Song • Artist" while a track is
-/// loaded; show that as "Song - Artist", otherwise plain "Spotify".
 pub fn pretty_title(raw: &str) -> String {
     match raw.trim().split_once(" \u{2022} ") {
         Some((song, artist)) if !song.trim().is_empty() && !artist.trim().is_empty() => {
             format!("{} - {}", song.trim(), artist.trim())
         }
-        _ => "Spotify".to_string(),
+        _ => "spotify-rs".to_string(),
     }
 }
 
-/// JS that performs a media command inside the Spotify page.
 pub fn media_js(cmd: Media) -> &'static str {
     match cmd {
         Media::PlayPause => {
@@ -111,10 +99,6 @@ document.querySelectorAll('audio,video').forEach(m=>{m.paused?m.play():m.pause()
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Window subclass (receives the taskbar button clicks)
-// ---------------------------------------------------------------------------
 
 pub static PROXY: Mutex<Option<EventLoopProxy<UserEvent>>> = Mutex::new(None);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
@@ -164,10 +148,6 @@ fn hwnd_from(h: isize) -> HWND {
     HWND(h as *mut core::ffi::c_void)
 }
 
-// ---------------------------------------------------------------------------
-// Thumbnail toolbar
-// ---------------------------------------------------------------------------
-
 pub struct ThumbBar {
     list: ITaskbarList3,
     hwnd: HWND,
@@ -201,7 +181,6 @@ impl ThumbBar {
         self.added
     }
 
-    /// Returns true once the buttons are on the taskbar thumbnail.
     pub fn try_add(&mut self) -> bool {
         if self.added {
             return true;
@@ -243,10 +222,6 @@ fn button(id: u32, icon: HICON, tip: &str) -> THUMBBUTTON {
     b
 }
 
-// ---------------------------------------------------------------------------
-// Glyph rendering (white shapes on transparent, 4x4 supersampled)
-// ---------------------------------------------------------------------------
-
 type Tri = [(f32, f32); 3];
 
 fn in_tri(p: (f32, f32), t: &Tri) -> bool {
@@ -263,7 +238,6 @@ fn in_rect(p: (f32, f32), x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
     p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1
 }
 
-// Shapes are defined on a 24x24 grid.
 fn glyph_play(p: (f32, f32)) -> bool {
     in_tri(p, &[(7.0, 4.0), (7.0, 20.0), (20.0, 12.0)])
 }
@@ -325,7 +299,7 @@ mod tests {
     #[test]
     fn titles() {
         assert_eq!(pretty_title("Blinding Lights \u{2022} The Weeknd"), "Blinding Lights - The Weeknd");
-        assert_eq!(pretty_title("Spotify \u{2013} Web Player"), "Spotify");
-        assert_eq!(pretty_title(""), "Spotify");
+        assert_eq!(pretty_title("Spotify \u{2013} Web Player"), "spotify-rs");
+        assert_eq!(pretty_title(""), "spotify-rs");
     }
 }

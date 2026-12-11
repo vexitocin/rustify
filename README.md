@@ -1,2 +1,18 @@
 # spotify-rs
-A rust "client" for spotify.
+A Rust client for Spotify.
+
+## Themes and plugins
+
+The app loads customizations at startup from its data directory:
+
+- Put a CSS theme in `theme.css`.
+- Put standalone JavaScript plugins in `plugins/` as `.js` files. They load in
+  filename order after the page DOM is ready.
+
+On Linux and macOS, the default directory is `~/.local/share/spotify-rs` (or
+`$XDG_DATA_HOME/spotify-rs` when `XDG_DATA_HOME` is set). On Windows, it is
+`%APPDATA%/spotify-rs` when no earlier data-directory environment variable is
+available. Restart the app after adding or editing files.
+
+Plugins execute as JavaScript in the Spotify page. Only use scripts you trust.
+These are standalone scripts.
