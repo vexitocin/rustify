@@ -20,15 +20,5 @@ available. Restart the app after adding or editing files.
 Plugins execute as JavaScript in the Spotify page. Only use scripts you trust.
 These are standalone scripts.
 
-## Spicy Lyrics port
-
-The app includes a core port of [Spicy Lyrics](https://github.com/Spikerko/spicy-lyrics):
-timed line- and syllable-synced lyrics in a floating panel. The upstream
-romanization, dynamic backgrounds, settings, and lyrics manager are not ported.
-The port is distributed under AGPL-3.0; see [LICENSE](LICENSE).
-
-Before lyrics are requested, the app asks you to review and accept Spicy Lyrics'
-Terms and Privacy Policy. After consent, the service receives the Spotify track
-ID and access token; the service and its network providers also receive your IP
-address. The port uses the online service only with written permission from its
-operators. Its availability and lyrics coverage are controlled by that service.
+The Spicy Lyrics integration was an experimental test and was not ready for
+release. It is not included in this version.

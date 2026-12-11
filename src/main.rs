@@ -14,7 +14,6 @@ use wry::WebViewBuilder;
 mod win;
 
 const SPOTIFY_URL: &str = "https://open.spotify.com";
-const SPICY_LYRICS_JS: &str = include_str!("../assets/spicy_lyrics.js");
 
 #[cfg(target_os = "windows")]
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -435,7 +434,6 @@ fn customization_scripts(dir: &Path) -> Vec<String> {
 
 fn startup_scripts(dir: &Path) -> Vec<String> {
     let mut scripts = vec![adblock_script(dir)];
-    scripts.push(SPICY_LYRICS_JS.to_string());
     scripts.extend(customization_scripts(dir));
     scripts
 }
