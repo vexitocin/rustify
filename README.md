@@ -20,5 +20,13 @@ available. Restart the app after adding or editing files.
 Plugins execute as JavaScript in the Spotify page. Only use scripts you trust.
 These are standalone scripts.
 
-The Spicy Lyrics integration was an experimental test and was not ready for
-release. It is not included in this version.
+The built-in EQ control provides ten frequency bands, presets, and a preamp.
+Custom settings are saved locally; the EQ starts disabled each time the app
+opens.
+
+On Windows, the taskbar play/pause button follows Spotify's current playback
+state.
+
+Audio-ad handling also attempts to skip tracks that Spotify's player identifies
+as ads. This relies on Spotify's internal player and may stop working if
+Spotify changes it.

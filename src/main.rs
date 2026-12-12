@@ -202,6 +202,79 @@ const ADBLOCK_JS: &str = r##"(() => {
     '[aria-label*="advertisement" i]',
     '[aria-label*="sponsored" i]'
   ].join(",");
+  const hookedStreamers = new WeakSet();
+  const findAdStreamer = () => {
+    const chunks = window.webpackChunkclient_web;
+    if (!chunks || typeof chunks.push !== "function") return null;
+    let webpackRequire;
+    chunks.push([[`spotify-rs-${Date.now()}-${Math.random()}`], {}, (require) => {
+      webpackRequire = require;
+    }]);
+    if (!webpackRequire?.c) return null;
+
+    const visited = new WeakSet();
+    let inspected = 0;
+    const find = (value, depth) => {
+      if ((!value || (typeof value !== "object" && typeof value !== "function")) ||
+          visited.has(value) || depth > 8 || inspected >= 10000) return null;
+      visited.add(value);
+      inspected += 1;
+      try {
+        const streamer = value._streamer;
+        if (typeof value.nextTrack === "function" &&
+            typeof value.pause === "function" &&
+            typeof value.resume === "function" &&
+            typeof streamer?.on === "function" &&
+            typeof streamer?._listPlayer?.next === "function") {
+          return streamer;
+        }
+        for (const key of Object.keys(value).slice(0, 100)) {
+          const descriptor = Object.getOwnPropertyDescriptor(value, key);
+          if (!descriptor || !Object.hasOwn(descriptor, "value")) continue;
+          const result = find(descriptor.value, depth + 1);
+          if (result) return result;
+        }
+      } catch (error) {
+        console.warn("spotify-rs: could not inspect a player module", error);
+      }
+      return null;
+    };
+
+    for (const module of Object.values(webpackRequire.c)) {
+      const streamer = find(module?.exports, 0);
+      if (streamer) return streamer;
+      if (inspected >= 10000) break;
+    }
+    return null;
+  };
+  const hookAdSkipping = () => {
+    const streamer = findAdStreamer();
+    if (!streamer || hookedStreamers.has(streamer)) return false;
+    streamer.on("track_loaded", (event) => {
+      const track = event?.data?.track;
+      if (!track || !(
+        track.isAd === true ||
+        track.contentType === "AD" ||
+        track.content_type === "AD" ||
+        track.uri?.includes(":ad:")
+      )) return;
+      try {
+        const result = streamer._listPlayer.next("trackdone");
+        result?.catch?.((error) => {
+          console.error("spotify-rs: could not skip an audio ad", error);
+        });
+      } catch (error) {
+        console.error("spotify-rs: could not skip an audio ad", error);
+      }
+    });
+    hookedStreamers.add(streamer);
+    return true;
+  };
+  if (!hookAdSkipping()) {
+    const discovery = setInterval(() => {
+      if (hookAdSkipping()) clearInterval(discovery);
+    }, 5000);
+  }
   const AD_RATES = [16, 8, 4, 2];
   const mediaState = new Map();
   let adActive = false;
@@ -302,6 +375,318 @@ const ADBLOCK_JS: &str = r##"(() => {
   if (!inject()) {
     const mo = new MutationObserver(() => { if (inject()) mo.disconnect(); });
     mo.observe(document, { childList: true, subtree: true });
+  }
+})();"##;
+
+const EQUALIZER_JS: &str = r##"(() => {
+  if (window.__spotifyRsEqualizer) return;
+  window.__spotifyRsEqualizer = true;
+
+  const STORAGE_KEY = "spotifyRsEqualizer";
+  const FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+  const LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+  const PRESETS = {
+    Flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    Bass: [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
+    Rock: [4, 2, -1, -3, 1, 3, 4, 5, 5, 4],
+    Vocal: [-2, -1, 0, 2, 4, 3, 1, 1, 0, -1],
+    Treble: [0, 0, 0, 0, 0, 0, 2, 4, 5, 6]
+  };
+  const state = {
+    enabled: false,
+    preamp: 0,
+    bands: [...PRESETS.Flat],
+    preset: "Flat"
+  };
+  const graphs = new Set();
+  const graphsByMedia = new WeakMap();
+  let audioContext = null;
+  let statusElement = null;
+  let enabledControl = null;
+  let presetControl = null;
+
+  const clamp = (value) => Math.min(12, Math.max(-12, value));
+  const readSettings = () => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+      if (!saved || typeof saved !== "object") return;
+      state.preamp = clamp(Number.isFinite(saved.preamp) ? saved.preamp : 0);
+      if (Array.isArray(saved.bands) && saved.bands.length === FREQUENCIES.length) {
+        state.bands = saved.bands.map((value) =>
+          clamp(Number.isFinite(value) ? value : 0)
+        );
+      }
+      if (Object.hasOwn(PRESETS, saved.preset) || saved.preset === "Custom") {
+        state.preset = saved.preset;
+      }
+    } catch (error) {
+      console.error("spotify-rs: could not read equalizer settings", error);
+    }
+  };
+  const saveSettings = () => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        preamp: state.preamp,
+        bands: state.bands,
+        preset: state.preset
+      }));
+    } catch (error) {
+      console.error("spotify-rs: could not save equalizer settings", error);
+      if (statusElement) statusElement.textContent = "Settings could not be saved.";
+    }
+  };
+  const updateGraph = (graph) => {
+    graph.preamp.gain.value = state.enabled ? Math.pow(10, state.preamp / 20) : 1;
+    graph.filters.forEach((filter, index) => {
+      filter.gain.value = state.enabled ? state.bands[index] : 0;
+    });
+  };
+  const attachMedia = (media) => {
+    const existing = graphsByMedia.get(media);
+    if (existing) {
+      graphs.add(existing);
+      updateGraph(existing);
+      return true;
+    }
+    if (!media.currentSrc && !media.src) return false;
+    const mediaUrl = new URL(media.currentSrc || media.src, window.location.href);
+    if (mediaUrl.origin !== window.location.origin && !media.crossOrigin) {
+      throw new Error("Spotify's audio element does not allow equalizer processing.");
+    }
+
+    const source = audioContext.createMediaElementSource(media);
+    const preamp = audioContext.createGain();
+    const filters = FREQUENCIES.map((frequency, index) => {
+      const filter = audioContext.createBiquadFilter();
+      filter.type = index === 0 ? "lowshelf" :
+        index === FREQUENCIES.length - 1 ? "highshelf" : "peaking";
+      filter.frequency.value = frequency;
+      filter.Q.value = 1.4;
+      return filter;
+    });
+    const graph = { media, source, preamp, filters };
+    try {
+      source.connect(preamp);
+      let output = preamp;
+      for (const filter of filters) {
+        output.connect(filter);
+        output = filter;
+      }
+      output.connect(audioContext.destination);
+    } catch (error) {
+      try {
+        source.disconnect();
+        source.connect(audioContext.destination);
+      } catch (fallbackError) {
+        console.error("spotify-rs: could not restore direct audio output", fallbackError);
+      }
+      throw error;
+    }
+    graphsByMedia.set(media, graph);
+    graphs.add(graph);
+    updateGraph(graph);
+    return true;
+  };
+  const activate = async () => {
+    const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextConstructor) throw new Error("Web Audio is not available in this browser.");
+    if (!audioContext) audioContext = new AudioContextConstructor();
+    if (audioContext.state === "suspended") await audioContext.resume();
+    let attached = false;
+    for (const media of document.querySelectorAll("audio,video")) {
+      if (media.paused || media.ended) continue;
+      attached = attachMedia(media) || attached;
+    }
+    statusElement.textContent = attached ?
+      "Equalizer is on." : "Equalizer is on; waiting for Spotify audio.";
+  };
+
+  const style = document.createElement("style");
+  style.textContent = `
+    #spotify-rs-eq-button {
+      position: fixed; right: 24px; bottom: 108px; z-index: 2147483000;
+      border: 0; border-radius: 999px; padding: 10px 16px;
+      color: #fff; background: #e5484d; font: 600 13px system-ui, sans-serif;
+      cursor: pointer; box-shadow: 0 5px 24px #0009;
+    }
+    #spotify-rs-eq-panel {
+      position: fixed; right: 24px; bottom: 158px; z-index: 2147482999;
+      width: min(390px, calc(100vw - 32px)); max-height: min(590px, calc(100vh - 180px));
+      overflow-y: auto; padding: 16px; color: #f5f5f5; background: #090909;
+      border: 1px solid #303030; border-radius: 14px; box-shadow: 0 14px 54px #000b;
+      font: 13px/1.45 system-ui, sans-serif;
+    }
+    #spotify-rs-eq-panel[hidden] { display: none; }
+    #spotify-rs-eq-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
+    #spotify-rs-eq-head strong { color:#ff6b6b; font-size:15px; }
+    #spotify-rs-eq-close, #spotify-rs-eq-preset {
+      color:#f5f5f5; background:#1b1b1b; border:1px solid #383838;
+      border-radius:7px; padding:6px 9px;
+    }
+    #spotify-rs-eq-enable { display:flex; align-items:center; gap:8px; margin:4px 0 12px; }
+    #spotify-rs-eq-presets, #spotify-rs-eq-preamp-row {
+      display:flex; align-items:center; gap:10px; margin-bottom:10px;
+    }
+    #spotify-rs-eq-bands { display:grid; gap:7px; }
+    .spotify-rs-eq-row { display:grid; grid-template-columns:48px 1fr 38px; align-items:center; gap:8px; }
+    .spotify-rs-eq-row output { color:#aaa; text-align:right; font-variant-numeric:tabular-nums; }
+    .spotify-rs-eq-row input, #spotify-rs-eq-preamp { width:100%; accent-color:#ff6b6b; }
+    #spotify-rs-eq-status { min-height:20px; margin-top:10px; color:#aaa; }
+    #spotify-rs-eq-note { margin-top:8px; color:#777; font-size:11px; }
+    @media (max-width:600px) {
+      #spotify-rs-eq-panel { right:12px; bottom:154px; }
+      #spotify-rs-eq-button { right:12px; }
+    }
+  `;
+
+  const make = (tag, id, text) => {
+    const element = document.createElement(tag);
+    if (id) element.id = id;
+    if (text) element.textContent = text;
+    return element;
+  };
+  const setStatus = (text) => {
+    if (statusElement) statusElement.textContent = text;
+  };
+  const buildPanel = () => {
+    if (!document.body || document.getElementById("spotify-rs-eq-button")) return;
+    const button = make("button", "spotify-rs-eq-button", "EQ");
+    button.type = "button";
+    button.setAttribute("aria-expanded", "false");
+    const panel = make("section", "spotify-rs-eq-panel");
+    panel.hidden = true;
+
+    const header = make("header", "spotify-rs-eq-head");
+    header.appendChild(make("strong", "", "10-band Equalizer"));
+    const close = make("button", "spotify-rs-eq-close", "Close");
+    close.type = "button";
+    close.addEventListener("click", () => {
+      panel.hidden = true;
+      button.setAttribute("aria-expanded", "false");
+    });
+    header.appendChild(close);
+
+    const enableLabel = make("label", "spotify-rs-eq-enable");
+    enabledControl = make("input");
+    enabledControl.type = "checkbox";
+    enabledControl.addEventListener("change", async () => {
+      state.enabled = enabledControl.checked;
+      if (!state.enabled) {
+        graphs.forEach(updateGraph);
+        setStatus("Equalizer is off.");
+        return;
+      }
+      try {
+        await activate();
+      } catch (error) {
+        state.enabled = false;
+        enabledControl.checked = false;
+        graphs.forEach(updateGraph);
+        console.error("spotify-rs: could not enable equalizer", error);
+        setStatus(error instanceof Error ? error.message : "Equalizer could not be enabled.");
+      }
+    });
+    enableLabel.append(enabledControl, " Enable equalizer");
+
+    const presets = make("label", "spotify-rs-eq-presets", "Preset");
+    presetControl = make("select", "spotify-rs-eq-preset");
+    for (const name of [...Object.keys(PRESETS), "Custom"]) {
+      const option = make("option", "", name);
+      option.value = name;
+      presetControl.appendChild(option);
+    }
+    presetControl.addEventListener("change", () => {
+      state.preset = presetControl.value;
+      if (state.preset === "Custom") {
+        saveSettings();
+        return;
+      }
+      state.bands = [...PRESETS[state.preset]];
+      document.querySelectorAll(".spotify-rs-eq-band").forEach((input, index) => {
+        input.value = String(state.bands[index]);
+        input.nextElementSibling.textContent = `${state.bands[index]} dB`;
+      });
+      graphs.forEach(updateGraph);
+      saveSettings();
+    });
+    presets.appendChild(presetControl);
+
+    const preampRow = make("label", "spotify-rs-eq-preamp-row", "Preamp");
+    const preamp = make("input", "spotify-rs-eq-preamp");
+    preamp.type = "range";
+    preamp.min = "-12";
+    preamp.max = "12";
+    preamp.step = "1";
+    preamp.value = String(state.preamp);
+    const preampValue = make("output", "spotify-rs-eq-preamp-value", `${state.preamp} dB`);
+    preamp.addEventListener("input", () => {
+      state.preamp = Number(preamp.value);
+      preampValue.textContent = `${state.preamp} dB`;
+      graphs.forEach(updateGraph);
+      saveSettings();
+    });
+    preampRow.append(preamp, preampValue);
+
+    const bands = make("div", "spotify-rs-eq-bands");
+    FREQUENCIES.forEach((frequency, index) => {
+      const row = make("label");
+      row.className = "spotify-rs-eq-row";
+      const input = make("input");
+      input.className = "spotify-rs-eq-band";
+      input.type = "range";
+      input.min = "-12";
+      input.max = "12";
+      input.step = "1";
+      input.value = String(state.bands[index]);
+      input.setAttribute("aria-label", `${frequency} Hz`);
+      const value = make("output", "", `${state.bands[index]} dB`);
+      input.addEventListener("input", () => {
+        state.bands[index] = Number(input.value);
+        state.preset = "Custom";
+        presetControl.value = "Custom";
+        value.textContent = `${state.bands[index]} dB`;
+        graphs.forEach(updateGraph);
+        saveSettings();
+      });
+      row.append(make("span", "", `${LABELS[index]} Hz`), input, value);
+      bands.appendChild(row);
+    });
+    statusElement = make("div", "spotify-rs-eq-status", "Equalizer is off.");
+    const note = make("div", "spotify-rs-eq-note", "Changes are saved on this device. The equalizer starts off after each restart.");
+    panel.append(header, enableLabel, presets, preampRow, bands, statusElement, note);
+    button.addEventListener("click", () => {
+      panel.hidden = !panel.hidden;
+      button.setAttribute("aria-expanded", String(!panel.hidden));
+    });
+    document.head.appendChild(style);
+    document.body.append(button, panel);
+    presetControl.value = state.preset;
+  };
+
+  readSettings();
+  document.addEventListener("play", (event) => {
+    if (!state.enabled || !(event.target instanceof HTMLMediaElement)) return;
+    try {
+      if (audioContext?.state === "suspended") {
+        audioContext.resume().catch((error) => {
+          console.error("spotify-rs: could not resume equalizer audio", error);
+        });
+      }
+      if (audioContext) attachMedia(event.target);
+    } catch (error) {
+      console.error("spotify-rs: could not process Spotify audio", error);
+      setStatus(error instanceof Error ? error.message : "Equalizer could not process audio.");
+    }
+  }, true);
+  setInterval(() => {
+    for (const graph of graphs) {
+      if (!graph.media.isConnected) graphs.delete(graph);
+    }
+  }, 10000);
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", buildPanel, { once: true });
+  } else {
+    buildPanel();
   }
 })();"##;
 
@@ -434,6 +819,7 @@ fn customization_scripts(dir: &Path) -> Vec<String> {
 
 fn startup_scripts(dir: &Path) -> Vec<String> {
     let mut scripts = vec![adblock_script(dir)];
+    scripts.push(EQUALIZER_JS.to_string());
     scripts.extend(customization_scripts(dir));
     scripts
 }
@@ -591,9 +977,18 @@ const APP_JS: &str = r##"(() => {
   let last = null;
   setInterval(() => {
     let playing = false;
-    document.querySelectorAll("audio,video").forEach((m) => {
-      if (!m.paused && !m.ended) playing = true;
-    });
+    const control = document.querySelector('[data-testid="control-button-playpause"]');
+    const label = control ?
+      (control.getAttribute("aria-label") || control.getAttribute("title") || "").toLowerCase() : "";
+    if (/\bpause\b/.test(label)) {
+      playing = true;
+    } else if (/\bplay\b/.test(label)) {
+      playing = false;
+    } else {
+      document.querySelectorAll("audio,video").forEach((media) => {
+        if (!media.paused && !media.ended) playing = true;
+      });
+    }
     if (playing !== last) { last = playing; post(playing ? "playing:1" : "playing:0"); }
   }, 500);
 
