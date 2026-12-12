@@ -1,4 +1,4 @@
-# spotify-rs
+# rustify
 A Rust client for Spotify.
 
 ## Themes and plugins
