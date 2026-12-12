@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rustify Equalizer</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #080808;
+    --panel: #111;
+    --panel-raised: #181818;
+    --border: #2a2a2a;
+    --fg: #f5f5f5;
+    --dim: #999;
+    --accent: #e5484d;
+    --accent-light: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    min-width: 390px;
+    min-height: 100vh;
+    margin: 0;
+    padding: 28px;
+    color: var(--fg);
+    background:
+      radial-gradient(ellipse at 85% 0, #501a1c55, transparent 38%),
+      var(--bg);
+    font: 14px/1.5 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  }
+  main { max-width: 620px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 14px; margin: 0 0 24px; }
+  .brand {
+    display: grid;
+    width: 42px;
+    height: 42px;
+    place-items: center;
+    color: #fff;
+    background: var(--accent);
+    border-radius: 12px;
+    box-shadow: 0 6px 24px #e5484d44;
+  }
+  h1 { margin: 0; font-size: 21px; line-height: 1.2; letter-spacing: -.3px; }
+  .subtitle { margin-top: 4px; color: var(--dim); font-size: 12px; }
+  section {
+    margin: 14px 0;
+    padding: 18px;
+    background: linear-gradient(145deg, #151515, #0d0d0d);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 12px 35px #0006;
+  }
+  .section-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .enable-row { display: flex; align-items: center; gap: 10px; }
+  input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--accent); }
+  select {
+    min-width: 150px;
+    padding: 8px 32px 8px 10px;
+    color: var(--fg);
+    background: var(--panel-raised);
+    border: 1px solid #383838;
+    border-radius: 8px;
+    font: inherit;
+  }
+  .preamp { display: grid; grid-template-columns: 72px 1fr 54px; align-items: center; gap: 12px; }
+  .bands { display: grid; gap: 11px; }
+  .band { display: grid; grid-template-columns: 54px 1fr 50px; align-items: center; gap: 12px; }
+  .frequency { color: #ccc; font-size: 12px; font-variant-numeric: tabular-nums; }
+  output { color: var(--accent-light); text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
+  input[type="range"] { width: 100%; accent-color: var(--accent-light); }
+  .actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  #status { color: var(--dim); font-size: 12px; text-align: right; }
+  .scale { display: flex; justify-content: space-between; margin: -5px 62px 12px 66px; color: #777; font-size: 10px; }
+  .footer { margin: 16px 3px 0; color: #777; font-size: 11px; }
+  @media (max-width: 460px) {
+    body { min-width: 0; padding: 18px; }
+    section { padding: 14px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand" aria-hidden="true">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none">
+        <path d="M5 5v14M10 3v18M15 7v10M20 4v16" stroke="white" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="5" cy="10" r="2" fill="#080808"/>
+        <circle cx="10" cy="15" r="2" fill="#080808"/>
+        <circle cx="15" cy="11" r="2" fill="#080808"/>
+        <circle cx="20" cy="8" r="2" fill="#080808"/>
+      </svg>
+    </div>
+    <div>
+      <h1>Equalizer</h1>
+      <div class="subtitle">Shape your sound</div>
+    </div>
+  </header>
+  <section>
+    <div class="section-heading">
+      <label class="enable-row"><input id="enabled" type="checkbox"> Enable equalizer</label>
+      <span id="status">Equalizer off</span>
+    </div>
+    <div class="actions">
+      <label for="preset">Preset</label>
+      <select id="preset">
+        <option>Flat</option>
+        <option>Bass</option>
+        <option>Rock</option>
+        <option>Vocal</option>
+        <option>Treble</option>
+        <option>Custom</option>
+      </select>
+    </div>
+  </section>
+  <section>
+    <div class="section-heading"><span>Preamp</span><span>Output gain</span></div>
+    <div class="scale"><span>-12 dB</span><span>0</span><span>+12 dB</span></div>
+    <label class="preamp">
+      <span class="frequency">Preamp</span>
+      <input id="preamp" type="range" min="-12" max="12" step="1" value="0" aria-label="Preamp in decibels">
+      <output id="preamp-value">0 dB</output>
+    </label>
+  </section>
+  <section>
+    <div class="section-heading"><span>Frequency bands</span><span>Gain</span></div>
+    <div class="scale"><span>-12 dB</span><span>0</span><span>+12 dB</span></div>
+    <div id="bands" class="bands"></div>
+  </section>
+  <p class="footer">Settings are saved locally. Audio processing starts off after each app restart.</p>
+</main>
+<script>
+  (() => {
+    const FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+    const LABELS = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"];
+    const enabled = document.getElementById("enabled");
+    const preset = document.getElementById("preset");
+    const preamp = document.getElementById("preamp");
+    const preampValue = document.getElementById("preamp-value");
+    const status = document.getElementById("status");
+    const bandsContainer = document.getElementById("bands");
+    const bandInputs = [];
+
+    const post = (message) => {
+      try {
+        window.ipc.postMessage(message);
+      } catch (error) {
+        console.error("rustify: could not send equalizer setting", error);
+        status.textContent = "Could not reach the audio player.";
+      }
+    };
+    const setValue = (output, value) => {
+      output.textContent = `${value} dB`;
+    };
+    FREQUENCIES.forEach((frequency, index) => {
+      const row = document.createElement("label");
+      row.className = "band";
+      const label = document.createElement("span");
+      label.className = "frequency";
+      label.textContent = LABELS[index];
+      const input = document.createElement("input");
+      input.type = "range";
+      input.min = "-12";
+      input.max = "12";
+      input.step = "1";
+      input.value = "0";
+      input.setAttribute("aria-label", `${frequency} Hz gain`);
+      const value = document.createElement("output");
+      setValue(value, 0);
+      input.addEventListener("input", () => {
+        preset.value = "Custom";
+        setValue(value, input.value);
+        post(`eq:set:band:${index}:${input.value}`);
+      });
+      row.append(label, input, value);
+      bandsContainer.appendChild(row);
+      bandInputs.push({ input, value });
+    });
+
+    enabled.addEventListener("change", () => {
+      post(`eq:set:enabled:${enabled.checked ? "1" : "0"}`);
+    });
+    preset.addEventListener("change", () => {
+      post(`eq:set:preset:${preset.value}`);
+    });
+    preamp.addEventListener("input", () => {
+      setValue(preampValue, preamp.value);
+      post(`eq:set:preamp:${preamp.value}`);
+    });
+
+    window.__eqWindow = {
+      setState(value) {
+        if (!value || !Array.isArray(value.bands) || value.bands.length !== bandInputs.length) return;
+        enabled.checked = value.enabled === true;
+        preamp.value = String(value.preamp);
+        setValue(preampValue, preamp.value);
+        preset.value = value.preset || "Flat";
+        bandInputs.forEach(({ input, value: output }, index) => {
+          input.value = String(value.bands[index]);
+          setValue(output, input.value);
+        });
+        status.textContent = value.message || (value.enabled ? "Equalizer on" : "Equalizer off");
+      },
+      requestState() {
+        post("eq:request");
+      }
+    };
+    window.__eqWindow.requestState();
+  })();
+</script>
+</body>
+</html>

@@ -1,3 +1,4 @@
+use super::EqMessage;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Mutex,
@@ -43,11 +44,15 @@ pub enum UserEvent {
     Reload,
     Playing(bool),
     Media(Media),
+    Equalizer(EqMessage),
     TaskbarButtonCreated,
     Title(String),
 }
 
 pub fn parse_ipc(msg: &str) -> Option<UserEvent> {
+    if let Some(message) = super::parse_eq_message(msg) {
+        return Some(UserEvent::Equalizer(message));
+    }
     Some(match msg {
         "drag" => UserEvent::Drag,
         "min" => UserEvent::Minimize,
@@ -80,7 +85,7 @@ pub fn pretty_title(raw: &str) -> String {
         Some((song, artist)) if !song.trim().is_empty() && !artist.trim().is_empty() => {
             format!("{} - {}", song.trim(), artist.trim())
         }
-        _ => "spotify-rs".to_string(),
+        _ => "Rustify".to_string(),
     }
 }
 
@@ -299,7 +304,7 @@ mod tests {
     #[test]
     fn titles() {
         assert_eq!(pretty_title("Blinding Lights \u{2022} The Weeknd"), "Blinding Lights - The Weeknd");
-        assert_eq!(pretty_title("Spotify \u{2013} Web Player"), "spotify-rs");
-        assert_eq!(pretty_title(""), "spotify-rs");
+        assert_eq!(pretty_title("Spotify \u{2013} Web Player"), "Rustify");
+        assert_eq!(pretty_title(""), "Rustify");
     }
 }

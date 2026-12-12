@@ -32,6 +32,6 @@ jobs:
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
-          name: spotify-rs-windows-x64
+          name: rustify-windows-x64
           path: target/x86_64-pc-windows-msvc/release/*.exe
           if-no-files-found: error

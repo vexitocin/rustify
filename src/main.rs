@@ -15,6 +15,44 @@ mod win;
 
 const SPOTIFY_URL: &str = "https://open.spotify.com";
 
+#[derive(Debug, Clone)]
+pub(crate) enum EqMessage {
+    Open,
+    Request,
+    Set(String),
+    State(String),
+}
+
+fn parse_eq_message(message: &str) -> Option<EqMessage> {
+    Some(match message {
+        "eq" => EqMessage::Open,
+        "eq:request" => EqMessage::Request,
+        other => {
+            if let Some(setting) = other.strip_prefix("eq:set:") {
+                EqMessage::Set(setting.to_string())
+            } else if let Some(state) = other.strip_prefix("eq:state:") {
+                EqMessage::State(state.to_string())
+            } else {
+                return None;
+            }
+        }
+    })
+}
+
+const EQ_REQUEST_JS: &str = concat!(
+    "(()=>{let n=0;",
+    "const r=()=>{const e=window.__spotifyRsEqualizer;",
+    "if(e){e.requestState();}else if(n++<100){setTimeout(r,100);}};",
+    "r();})()"
+);
+
+fn eq_setting_script(setting: &str) -> String {
+    let setting = js_string(setting);
+    format!(
+        "(()=>{{let n=0;const r=()=>{{const e=window.__spotifyRsEqualizer;if(e){{e.setSetting({setting});}}else if(n++<100){{setTimeout(r,100);}}}};r();}})()"
+    )
+}
+
 #[cfg(target_os = "windows")]
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
@@ -235,7 +273,7 @@ const ADBLOCK_JS: &str = r##"(() => {
           if (result) return result;
         }
       } catch (error) {
-        console.warn("spotify-rs: could not inspect a player module", error);
+        console.warn("rustify: could not inspect a player module", error);
       }
       return null;
     };
@@ -261,10 +299,10 @@ const ADBLOCK_JS: &str = r##"(() => {
       try {
         const result = streamer._listPlayer.next("trackdone");
         result?.catch?.((error) => {
-          console.error("spotify-rs: could not skip an audio ad", error);
+          console.error("rustify: could not skip an audio ad", error);
         });
       } catch (error) {
-        console.error("spotify-rs: could not skip an audio ad", error);
+        console.error("rustify: could not skip an audio ad", error);
       }
     });
     hookedStreamers.add(streamer);
@@ -378,318 +416,8 @@ const ADBLOCK_JS: &str = r##"(() => {
   }
 })();"##;
 
-const EQUALIZER_JS: &str = r##"(() => {
-  if (window.__spotifyRsEqualizer) return;
-  window.__spotifyRsEqualizer = true;
-
-  const STORAGE_KEY = "spotifyRsEqualizer";
-  const FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-  const LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
-  const PRESETS = {
-    Flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    Bass: [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
-    Rock: [4, 2, -1, -3, 1, 3, 4, 5, 5, 4],
-    Vocal: [-2, -1, 0, 2, 4, 3, 1, 1, 0, -1],
-    Treble: [0, 0, 0, 0, 0, 0, 2, 4, 5, 6]
-  };
-  const state = {
-    enabled: false,
-    preamp: 0,
-    bands: [...PRESETS.Flat],
-    preset: "Flat"
-  };
-  const graphs = new Set();
-  const graphsByMedia = new WeakMap();
-  let audioContext = null;
-  let statusElement = null;
-  let enabledControl = null;
-  let presetControl = null;
-
-  const clamp = (value) => Math.min(12, Math.max(-12, value));
-  const readSettings = () => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-      if (!saved || typeof saved !== "object") return;
-      state.preamp = clamp(Number.isFinite(saved.preamp) ? saved.preamp : 0);
-      if (Array.isArray(saved.bands) && saved.bands.length === FREQUENCIES.length) {
-        state.bands = saved.bands.map((value) =>
-          clamp(Number.isFinite(value) ? value : 0)
-        );
-      }
-      if (Object.hasOwn(PRESETS, saved.preset) || saved.preset === "Custom") {
-        state.preset = saved.preset;
-      }
-    } catch (error) {
-      console.error("spotify-rs: could not read equalizer settings", error);
-    }
-  };
-  const saveSettings = () => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({
-        preamp: state.preamp,
-        bands: state.bands,
-        preset: state.preset
-      }));
-    } catch (error) {
-      console.error("spotify-rs: could not save equalizer settings", error);
-      if (statusElement) statusElement.textContent = "Settings could not be saved.";
-    }
-  };
-  const updateGraph = (graph) => {
-    graph.preamp.gain.value = state.enabled ? Math.pow(10, state.preamp / 20) : 1;
-    graph.filters.forEach((filter, index) => {
-      filter.gain.value = state.enabled ? state.bands[index] : 0;
-    });
-  };
-  const attachMedia = (media) => {
-    const existing = graphsByMedia.get(media);
-    if (existing) {
-      graphs.add(existing);
-      updateGraph(existing);
-      return true;
-    }
-    if (!media.currentSrc && !media.src) return false;
-    const mediaUrl = new URL(media.currentSrc || media.src, window.location.href);
-    if (mediaUrl.origin !== window.location.origin && !media.crossOrigin) {
-      throw new Error("Spotify's audio element does not allow equalizer processing.");
-    }
-
-    const source = audioContext.createMediaElementSource(media);
-    const preamp = audioContext.createGain();
-    const filters = FREQUENCIES.map((frequency, index) => {
-      const filter = audioContext.createBiquadFilter();
-      filter.type = index === 0 ? "lowshelf" :
-        index === FREQUENCIES.length - 1 ? "highshelf" : "peaking";
-      filter.frequency.value = frequency;
-      filter.Q.value = 1.4;
-      return filter;
-    });
-    const graph = { media, source, preamp, filters };
-    try {
-      source.connect(preamp);
-      let output = preamp;
-      for (const filter of filters) {
-        output.connect(filter);
-        output = filter;
-      }
-      output.connect(audioContext.destination);
-    } catch (error) {
-      try {
-        source.disconnect();
-        source.connect(audioContext.destination);
-      } catch (fallbackError) {
-        console.error("spotify-rs: could not restore direct audio output", fallbackError);
-      }
-      throw error;
-    }
-    graphsByMedia.set(media, graph);
-    graphs.add(graph);
-    updateGraph(graph);
-    return true;
-  };
-  const activate = async () => {
-    const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextConstructor) throw new Error("Web Audio is not available in this browser.");
-    if (!audioContext) audioContext = new AudioContextConstructor();
-    if (audioContext.state === "suspended") await audioContext.resume();
-    let attached = false;
-    for (const media of document.querySelectorAll("audio,video")) {
-      if (media.paused || media.ended) continue;
-      attached = attachMedia(media) || attached;
-    }
-    statusElement.textContent = attached ?
-      "Equalizer is on." : "Equalizer is on; waiting for Spotify audio.";
-  };
-
-  const style = document.createElement("style");
-  style.textContent = `
-    #spotify-rs-eq-button {
-      position: fixed; right: 24px; bottom: 108px; z-index: 2147483000;
-      border: 0; border-radius: 999px; padding: 10px 16px;
-      color: #fff; background: #e5484d; font: 600 13px system-ui, sans-serif;
-      cursor: pointer; box-shadow: 0 5px 24px #0009;
-    }
-    #spotify-rs-eq-panel {
-      position: fixed; right: 24px; bottom: 158px; z-index: 2147482999;
-      width: min(390px, calc(100vw - 32px)); max-height: min(590px, calc(100vh - 180px));
-      overflow-y: auto; padding: 16px; color: #f5f5f5; background: #090909;
-      border: 1px solid #303030; border-radius: 14px; box-shadow: 0 14px 54px #000b;
-      font: 13px/1.45 system-ui, sans-serif;
-    }
-    #spotify-rs-eq-panel[hidden] { display: none; }
-    #spotify-rs-eq-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
-    #spotify-rs-eq-head strong { color:#ff6b6b; font-size:15px; }
-    #spotify-rs-eq-close, #spotify-rs-eq-preset {
-      color:#f5f5f5; background:#1b1b1b; border:1px solid #383838;
-      border-radius:7px; padding:6px 9px;
-    }
-    #spotify-rs-eq-enable { display:flex; align-items:center; gap:8px; margin:4px 0 12px; }
-    #spotify-rs-eq-presets, #spotify-rs-eq-preamp-row {
-      display:flex; align-items:center; gap:10px; margin-bottom:10px;
-    }
-    #spotify-rs-eq-bands { display:grid; gap:7px; }
-    .spotify-rs-eq-row { display:grid; grid-template-columns:48px 1fr 38px; align-items:center; gap:8px; }
-    .spotify-rs-eq-row output { color:#aaa; text-align:right; font-variant-numeric:tabular-nums; }
-    .spotify-rs-eq-row input, #spotify-rs-eq-preamp { width:100%; accent-color:#ff6b6b; }
-    #spotify-rs-eq-status { min-height:20px; margin-top:10px; color:#aaa; }
-    #spotify-rs-eq-note { margin-top:8px; color:#777; font-size:11px; }
-    @media (max-width:600px) {
-      #spotify-rs-eq-panel { right:12px; bottom:154px; }
-      #spotify-rs-eq-button { right:12px; }
-    }
-  `;
-
-  const make = (tag, id, text) => {
-    const element = document.createElement(tag);
-    if (id) element.id = id;
-    if (text) element.textContent = text;
-    return element;
-  };
-  const setStatus = (text) => {
-    if (statusElement) statusElement.textContent = text;
-  };
-  const buildPanel = () => {
-    if (!document.body || document.getElementById("spotify-rs-eq-button")) return;
-    const button = make("button", "spotify-rs-eq-button", "EQ");
-    button.type = "button";
-    button.setAttribute("aria-expanded", "false");
-    const panel = make("section", "spotify-rs-eq-panel");
-    panel.hidden = true;
-
-    const header = make("header", "spotify-rs-eq-head");
-    header.appendChild(make("strong", "", "10-band Equalizer"));
-    const close = make("button", "spotify-rs-eq-close", "Close");
-    close.type = "button";
-    close.addEventListener("click", () => {
-      panel.hidden = true;
-      button.setAttribute("aria-expanded", "false");
-    });
-    header.appendChild(close);
-
-    const enableLabel = make("label", "spotify-rs-eq-enable");
-    enabledControl = make("input");
-    enabledControl.type = "checkbox";
-    enabledControl.addEventListener("change", async () => {
-      state.enabled = enabledControl.checked;
-      if (!state.enabled) {
-        graphs.forEach(updateGraph);
-        setStatus("Equalizer is off.");
-        return;
-      }
-      try {
-        await activate();
-      } catch (error) {
-        state.enabled = false;
-        enabledControl.checked = false;
-        graphs.forEach(updateGraph);
-        console.error("spotify-rs: could not enable equalizer", error);
-        setStatus(error instanceof Error ? error.message : "Equalizer could not be enabled.");
-      }
-    });
-    enableLabel.append(enabledControl, " Enable equalizer");
-
-    const presets = make("label", "spotify-rs-eq-presets", "Preset");
-    presetControl = make("select", "spotify-rs-eq-preset");
-    for (const name of [...Object.keys(PRESETS), "Custom"]) {
-      const option = make("option", "", name);
-      option.value = name;
-      presetControl.appendChild(option);
-    }
-    presetControl.addEventListener("change", () => {
-      state.preset = presetControl.value;
-      if (state.preset === "Custom") {
-        saveSettings();
-        return;
-      }
-      state.bands = [...PRESETS[state.preset]];
-      document.querySelectorAll(".spotify-rs-eq-band").forEach((input, index) => {
-        input.value = String(state.bands[index]);
-        input.nextElementSibling.textContent = `${state.bands[index]} dB`;
-      });
-      graphs.forEach(updateGraph);
-      saveSettings();
-    });
-    presets.appendChild(presetControl);
-
-    const preampRow = make("label", "spotify-rs-eq-preamp-row", "Preamp");
-    const preamp = make("input", "spotify-rs-eq-preamp");
-    preamp.type = "range";
-    preamp.min = "-12";
-    preamp.max = "12";
-    preamp.step = "1";
-    preamp.value = String(state.preamp);
-    const preampValue = make("output", "spotify-rs-eq-preamp-value", `${state.preamp} dB`);
-    preamp.addEventListener("input", () => {
-      state.preamp = Number(preamp.value);
-      preampValue.textContent = `${state.preamp} dB`;
-      graphs.forEach(updateGraph);
-      saveSettings();
-    });
-    preampRow.append(preamp, preampValue);
-
-    const bands = make("div", "spotify-rs-eq-bands");
-    FREQUENCIES.forEach((frequency, index) => {
-      const row = make("label");
-      row.className = "spotify-rs-eq-row";
-      const input = make("input");
-      input.className = "spotify-rs-eq-band";
-      input.type = "range";
-      input.min = "-12";
-      input.max = "12";
-      input.step = "1";
-      input.value = String(state.bands[index]);
-      input.setAttribute("aria-label", `${frequency} Hz`);
-      const value = make("output", "", `${state.bands[index]} dB`);
-      input.addEventListener("input", () => {
-        state.bands[index] = Number(input.value);
-        state.preset = "Custom";
-        presetControl.value = "Custom";
-        value.textContent = `${state.bands[index]} dB`;
-        graphs.forEach(updateGraph);
-        saveSettings();
-      });
-      row.append(make("span", "", `${LABELS[index]} Hz`), input, value);
-      bands.appendChild(row);
-    });
-    statusElement = make("div", "spotify-rs-eq-status", "Equalizer is off.");
-    const note = make("div", "spotify-rs-eq-note", "Changes are saved on this device. The equalizer starts off after each restart.");
-    panel.append(header, enableLabel, presets, preampRow, bands, statusElement, note);
-    button.addEventListener("click", () => {
-      panel.hidden = !panel.hidden;
-      button.setAttribute("aria-expanded", String(!panel.hidden));
-    });
-    document.head.appendChild(style);
-    document.body.append(button, panel);
-    presetControl.value = state.preset;
-  };
-
-  readSettings();
-  document.addEventListener("play", (event) => {
-    if (!state.enabled || !(event.target instanceof HTMLMediaElement)) return;
-    try {
-      if (audioContext?.state === "suspended") {
-        audioContext.resume().catch((error) => {
-          console.error("spotify-rs: could not resume equalizer audio", error);
-        });
-      }
-      if (audioContext) attachMedia(event.target);
-    } catch (error) {
-      console.error("spotify-rs: could not process Spotify audio", error);
-      setStatus(error instanceof Error ? error.message : "Equalizer could not process audio.");
-    }
-  }, true);
-  setInterval(() => {
-    for (const graph of graphs) {
-      if (!graph.media.isConnected) graphs.delete(graph);
-    }
-  }, 10000);
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", buildPanel, { once: true });
-  } else {
-    buildPanel();
-  }
-})();"##;
-
+const EQUALIZER_JS: &str = include_str!("../assets/equalizer.js");
+const EQUALIZER_HTML: &str = include_str!("../assets/equalizer.html");
 fn adblock_script(dir: &Path) -> String {
     let path = dir.join("filters.txt");
     if !path.exists() {
@@ -736,7 +464,7 @@ const PLUGIN_JS: &str = r##"(() => {
     try {
 __SOURCE__
     } catch (error) {
-      console.error("spotify-rs: failed to load plugin", __NAME__, error);
+      console.error("rustify: failed to load plugin", __NAME__, error);
     }
   };
   if (document.readyState === "loading") {
@@ -819,7 +547,8 @@ fn customization_scripts(dir: &Path) -> Vec<String> {
 
 fn startup_scripts(dir: &Path) -> Vec<String> {
     let mut scripts = vec![adblock_script(dir)];
-    scripts.push(EQUALIZER_JS.to_string());
+    let show_page_button = if cfg!(windows) { "false" } else { "true" };
+    scripts.push(EQUALIZER_JS.replace("__SHOW_PAGE_BUTTON__", show_page_button));
     scripts.extend(customization_scripts(dir));
     scripts
 }
@@ -857,6 +586,24 @@ mod tests {
         let (b, h) = parse_filters("! c\n||ads.example.com\n##.banner\n\n/pixel\n");
         assert_eq!(b, vec!["ads.example.com", "/pixel"]);
         assert_eq!(h, vec![".banner"]);
+    }
+
+    #[test]
+    fn parses_equalizer_messages() {
+        assert!(matches!(parse_eq_message("eq"), Some(EqMessage::Open)));
+        assert!(matches!(
+            parse_eq_message("eq:request"),
+            Some(EqMessage::Request)
+        ));
+        assert!(matches!(
+            parse_eq_message("eq:set:band:0:4"),
+            Some(EqMessage::Set(setting)) if setting == "band:0:4"
+        ));
+        assert!(matches!(
+            parse_eq_message("eq:state:{\"enabled\":true}"),
+            Some(EqMessage::State(state)) if state == "{\"enabled\":true}"
+        ));
+        assert!(parse_eq_message("eq:unknown").is_none());
     }
 
     #[test]
@@ -910,7 +657,7 @@ fn main() -> wry::Result<()> {
 
 #[cfg(not(windows))]
 fn run_other() -> wry::Result<()> {
-    let event_loop = EventLoopBuilder::new().build();
+    let event_loop = EventLoopBuilder::<EqMessage>::with_user_event().build();
 
     let window = WindowBuilder::new()
         .with_title("")
@@ -923,11 +670,18 @@ fn run_other() -> wry::Result<()> {
     let data = data_dir();
     let mut web_context = wry::WebContext::new(Some(data.clone()));
     let scripts = startup_scripts(&data);
+    let proxy = event_loop.create_proxy();
+    let ipc = move |req: wry::http::Request<String>| {
+        if let Some(message) = parse_eq_message(req.body()) {
+            let _ = proxy.send_event(message);
+        }
+    };
 
     let builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(SPOTIFY_URL)
         .with_user_agent(USER_AGENT)
-        .with_autoplay(true);
+        .with_autoplay(true)
+        .with_ipc_handler(ipc.clone());
     let builder = scripts
         .iter()
         .fold(builder, |builder, script| builder.with_initialization_script(script))
@@ -941,24 +695,72 @@ fn run_other() -> wry::Result<()> {
         .with_new_window_req_handler(|_url| false);
 
     #[cfg(target_os = "macos")]
-    let _webview = builder.build(&window)?;
+    let spotify = builder.build(&window)?;
 
     #[cfg(not(target_os = "macos"))]
-    let _webview = {
+    let spotify = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
         let vbox = window.default_vbox().expect("no gtk vbox");
         builder.build_gtk(vbox)?
     };
 
+    let eq_window = WindowBuilder::new()
+        .with_title("Rustify Equalizer")
+        .with_window_icon(Some(app_icon()))
+        .with_inner_size(LogicalSize::new(480.0, 720.0))
+        .with_min_inner_size(LogicalSize::new(390.0, 560.0))
+        .with_visible(false)
+        .build(&event_loop)
+        .expect("failed to create equalizer window");
+    let eq_builder = WebViewBuilder::with_web_context(&mut web_context)
+        .with_html(EQUALIZER_HTML)
+        .with_ipc_handler(ipc);
+
+    #[cfg(target_os = "macos")]
+    let eq_webview = eq_builder.build(&eq_window)?;
+
+    #[cfg(not(target_os = "macos"))]
+    let eq_webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = eq_window.default_vbox().expect("no equalizer gtk vbox");
+        eq_builder.build_gtk(vbox)?
+    };
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            *control_flow = ControlFlow::Exit;
+        match event {
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. }
+                if window_id == eq_window.id() =>
+            {
+                eq_window.set_visible(false);
+            }
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. }
+                if window_id == window.id() =>
+            {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(message) => match message {
+                EqMessage::Open => {
+                    eq_window.set_visible(true);
+                    let _ = eq_window.set_focus();
+                    let _ = eq_webview.evaluate_script("window.__eqWindow?.requestState()");
+                }
+                EqMessage::Request => {
+                    let _ = spotify.evaluate_script(EQ_REQUEST_JS);
+                }
+                EqMessage::Set(setting) => {
+                    let _ = spotify.evaluate_script(&eq_setting_script(&setting));
+                }
+                EqMessage::State(state) => {
+                    let state = js_string(&state);
+                    let _ = eq_webview.evaluate_script(&format!(
+                        "window.__eqWindow?.setState(JSON.parse({state}))"
+                    ));
+                }
+            },
+            _ => {}
         }
     });
 }
@@ -1030,7 +832,7 @@ fn run_windows() -> wry::Result<()> {
 
     let icon = app_icon();
     let window = WindowBuilder::new()
-        .with_title("spotify-rs")
+        .with_title("Rustify")
         .with_decorations(false)
         .with_undecorated_shadow(true)
         .with_window_icon(Some(icon.clone()))
@@ -1081,7 +883,7 @@ fn run_windows() -> wry::Result<()> {
     }
     let spotify = spotify_builder
         .with_initialization_script(APP_JS)
-        .with_ipc_handler(ipc)
+        .with_ipc_handler(ipc.clone())
         .with_document_title_changed_handler(move |t| {
             let _ = title_proxy.send_event(UserEvent::Title(win::pretty_title(&t)));
         })
@@ -1095,14 +897,35 @@ fn run_windows() -> wry::Result<()> {
         .with_new_window_req_handler(|_url| false)
         .build_as_child(&window)?;
 
+    let eq_window = WindowBuilder::new()
+        .with_title("Rustify Equalizer")
+        .with_window_icon(Some(app_icon()))
+        .with_inner_size(LogicalSize::new(480.0, 720.0))
+        .with_min_inner_size(LogicalSize::new(390.0, 560.0))
+        .with_visible(false)
+        .build(&event_loop)
+        .expect("failed to create equalizer window");
+    let eq_webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_html(EQUALIZER_HTML)
+        .with_ipc_handler(ipc)
+        .build_as_child(&eq_window)?;
+
     layout(&window, &header, &spotify);
+    let eq_layout = |window: &Window, webview: &WebView| {
+        let size = window.inner_size();
+        let _ = webview.set_bounds(Rect {
+            position: PhysicalPosition::new(0, 0).into(),
+            size: PhysicalSize::new(size.width, size.height).into(),
+        });
+    };
+    eq_layout(&eq_window, &eq_webview);
     let _ = spotify.focus();
 
     win::install_subclass(window.hwnd());
     let mut thumb = ThumbBar::new(window.hwnd());
     let mut playing = false;
     let mut attempts = 0u32;
-    let mut current_title = String::from("spotify-rs");
+    let mut current_title = String::from("Rustify");
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1119,10 +942,17 @@ fn run_windows() -> wry::Result<()> {
                     }
                 }
             }
-            Event::WindowEvent { event: wev, .. } => match wev {
-                WindowEvent::CloseRequested => exit = true,
+            Event::WindowEvent { window_id, event: wev, .. } => match wev {
+                WindowEvent::CloseRequested if window_id == eq_window.id() => {
+                    eq_window.set_visible(false)
+                }
+                WindowEvent::CloseRequested if window_id == window.id() => exit = true,
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                    layout(&window, &header, &spotify)
+                    if window_id == eq_window.id() {
+                        eq_layout(&eq_window, &eq_webview);
+                    } else if window_id == window.id() {
+                        layout(&window, &header, &spotify);
+                    }
                 }
                 _ => {}
             },
@@ -1148,6 +978,27 @@ fn run_windows() -> wry::Result<()> {
                 UserEvent::Media(cmd) => {
                     let _ = spotify.evaluate_script(win::media_js(cmd));
                 }
+                UserEvent::Equalizer(message) => match message {
+                    EqMessage::Open => {
+                        eq_window.set_visible(true);
+                        let _ = eq_window.set_focus();
+                        let _ = eq_webview.evaluate_script(
+                            "window.__eqWindow?.requestState()",
+                        );
+                    }
+                    EqMessage::Request => {
+                        let _ = spotify.evaluate_script(EQ_REQUEST_JS);
+                    }
+                    EqMessage::Set(setting) => {
+                        let _ = spotify.evaluate_script(&eq_setting_script(&setting));
+                    }
+                    EqMessage::State(state) => {
+                        let state = js_string(&state);
+                        let _ = eq_webview.evaluate_script(&format!(
+                            "window.__eqWindow?.setState(JSON.parse({state}))"
+                        ));
+                    }
+                },
                 UserEvent::Playing(p) => {
                     playing = p;
                     if let Some(t) = thumb.as_ref() {

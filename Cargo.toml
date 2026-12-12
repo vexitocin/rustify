@@ -1,8 +1,8 @@
 [package]
-name = "spotify-rs"
+name = "rustify"
 version = "0.1.0"
 edition = "2021"
-description = "A tiny native desktop client that hosts open.spotify.com"
+description = "Rustify, a native desktop client for Spotify"
 
 [dependencies]
 tao = "0.30"
